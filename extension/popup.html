@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  :root { color-scheme: dark; }
+  body {
+    width: 320px; margin: 0; padding: 14px;
+    background: #0b0e14; color: #e6ebf2;
+    font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 14px; margin: 0 0 10px; font-weight: 600; }
+  label { display: block; font-size: 11px; color: #8b96a8; margin: 9px 0 4px; }
+  input {
+    width: 100%; box-sizing: border-box; padding: 8px 10px;
+    background: #0f141d; color: #e6ebf2; border: 1px solid #232b3a; border-radius: 7px;
+    font: inherit;
+  }
+  button {
+    width: 100%; margin-top: 12px; padding: 9px 12px; cursor: pointer;
+    background: #174a80; color: #e6ebf2; border: 1px solid #1f5ea3; border-radius: 7px;
+    font: inherit; font-weight: 600;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { margin-top: 10px; font-size: 12px; color: #8b96a8; min-height: 16px; white-space: pre-wrap; }
+  #status.ok { color: #3ddc97; }
+  #status.err { color: #ff5d5d; }
+</style>
+</head>
+<body>
+  <h1>rudder2api import</h1>
+  <label for="server">Gateway URL</label>
+  <input id="server" placeholder="http://127.0.0.1:18620" />
+  <label for="key">API key</label>
+  <input id="key" type="password" placeholder="RUDDER2API_KEY" />
+  <label for="label">Account label (optional)</label>
+  <input id="label" placeholder="browser account" />
+  <button id="import">Read cookies and import</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

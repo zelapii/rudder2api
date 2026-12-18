@@ -1,0 +1,15 @@
+[Unit]
+Description=rudder2api gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rudder2api
+EnvironmentFile=-/opt/rudder2api/.env
+ExecStart=/root/.bun/bin/bun src/server.js
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

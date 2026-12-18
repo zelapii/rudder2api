@@ -1,0 +1,14 @@
+services:
+  rudder2api:
+    build: .
+    container_name: rudder2api
+    ports:
+      - "18620:18620"
+    environment:
+      RUDDER2API_HOST: 0.0.0.0
+      RUDDER2API_PORT: "18620"
+      RUDDER2API_KEY: ${RUDDER2API_KEY:-}
+      RUDDER2API_MODEL: ${RUDDER2API_MODEL:-th-rudder:free}
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

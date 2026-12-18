@@ -1,0 +1,18 @@
+{
+  "name": "rudder2api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenAI-compatible gateway for rudder.chat, built with Bun",
+  "bin": {
+    "rudder2api": "./src/cli.js"
+  },
+  "scripts": {
+    "start": "bun run src/cli.js",
+    "dev": "bun --watch src/server.js",
+    "test": "bun test"
+  },
+  "engines": {
+    "bun": ">=1.1"
+  }
+}
