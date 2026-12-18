@@ -9,8 +9,7 @@ import {
   loadSource,
   parseDataUrl,
 } from "./attachments.js";
-import { maskJar } from "./cookies.js";
-import { LoginError, loginToRudder } from "./login.js";
+import { Metrics } from "./metrics.js";
 import {
   buildToolPrompt,
   normalizeTools,
@@ -130,7 +129,7 @@ function eventError(event) {
  */
 export function createApp(cfg, options = {}) {
   const store = options.store || new AccountStore(cfg.dataDir);
-
+  const metrics = options.metrics || new Metrics(cfg.dataDir, { pricing: cfg.pricing });
   function authorized(req, url) {
     if (!cfg.key) return true;
     const header = req.headers.get("authorization") || "";
@@ -152,8 +151,10 @@ export function createApp(cfg, options = {}) {
     let lastError = null;
 
     for (;;) {
-      const account = store.pick(tried);
-      if (!account) {
+      const pinned = Boolean(input.accountId);
+      const account = pinned ? store.get(input.accountId) : store.pick(tried);
+      if (!account || account.disabled) {
+        if (pinned) throw new NoAccountsError("the account for this session is unavailable");
         if (lastError) {
           throw new UpstreamError(
             `all accounts failed: ${lastError.message}`,
@@ -211,7 +212,7 @@ export function createApp(cfg, options = {}) {
       } catch (err) {
         store.release(account);
         if (sessionId) upstream.deleteSession(sessionId).catch(() => {});
-        if (input.signal?.aborted) throw err;
+        if (input.signal?.aborted || pinned) throw err;
         const retryable =
           err instanceof AuthError ||
           err instanceof RateLimitError ||
@@ -243,6 +244,7 @@ export function createApp(cfg, options = {}) {
    * @param {any} body
    */
   async function handleChat(req, body) {
+    const startedAt = Date.now();
     const basePrompt = messagesToPrompt(body.messages);
     const tools = normalizeTools(body);
     const toolPrompt = buildToolPrompt(tools, body.tool_choice ?? body.function_call);
@@ -262,13 +264,26 @@ export function createApp(cfg, options = {}) {
     const created = Math.floor(Date.now() / 1000);
     const webSearch = resolveWebSearch(body);
 
-    const handle = await openChat({
-      prompt,
-      model,
-      signal: req.signal,
-      webSearch,
-      attachments,
-    });
+    let handle;
+    try {
+      handle = await openChat({
+        prompt,
+        model,
+        signal: req.signal,
+        webSearch,
+        attachments,
+      });
+    } catch (err) {
+      metrics.record({
+        endpoint: "chat",
+        model: requestedModel,
+        status: "error",
+        error: err.message,
+        duration_ms: Date.now() - startedAt,
+        stream,
+      });
+      throw err;
+    }
     store.markOk(handle.account);
 
     if (tools.length) {
@@ -306,6 +321,16 @@ export function createApp(cfg, options = {}) {
         completion_tokens: 0,
         total_tokens: 0,
       };
+      metrics.record({
+        endpoint: "chat",
+        model: requestedModel,
+        account: handle.account.label,
+        status: "ok",
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        duration_ms: Date.now() - startedAt,
+        stream,
+      });
 
       if (!stream) {
         const message = openaiCalls
@@ -479,6 +504,16 @@ export function createApp(cfg, options = {}) {
       } finally {
         finish(handle);
       }
+      metrics.record({
+        endpoint: "chat",
+        model: requestedModel,
+        account: handle.account.label,
+        status: "ok",
+        prompt_tokens: usage?.prompt_tokens || 0,
+        completion_tokens: usage?.completion_tokens || 0,
+        duration_ms: Date.now() - startedAt,
+        stream: false,
+      });
       return json({
         id,
         object: "chat.completion",
@@ -503,10 +538,27 @@ export function createApp(cfg, options = {}) {
     const buffered = handle.buffered.slice();
     const iterator = handle.iterator;
     let firstText = handle.firstText;
+    let streamRecorded = false;
+    const recordStream = (status, error, usage) => {
+      if (streamRecorded) return;
+      streamRecorded = true;
+      metrics.record({
+        endpoint: "chat",
+        model: requestedModel,
+        account: handle.account.label,
+        status,
+        error,
+        prompt_tokens: usage?.prompt_tokens || 0,
+        completion_tokens: usage?.completion_tokens || 0,
+        duration_ms: Date.now() - startedAt,
+        stream: true,
+      });
+    };
     const bodyStream = new ReadableStream({
       async start(controller) {
         const push = (payload) => controller.enqueue(encoder.encode(payload));
         let usage = null;
+        let failure = null;
         const seenCitations = new Set();
         const pushCitation = (event) => {
           const citation = citationFromEvent(event);
@@ -594,11 +646,13 @@ export function createApp(cfg, options = {}) {
           }
           push(SSE_DONE);
         } catch (err) {
+          failure = err.message || "upstream error";
           if (!req.signal.aborted) {
-            push(sseData(openaiError(err.message || "upstream error")));
+            push(sseData(openaiError(failure)));
             push(SSE_DONE);
           }
         } finally {
+          recordStream(req.signal.aborted ? "aborted" : failure ? "error" : "ok", failure, usage);
           finish(handle);
           try {
             controller.close();
@@ -608,6 +662,7 @@ export function createApp(cfg, options = {}) {
         }
       },
       cancel() {
+        recordStream("aborted", "client disconnected", null);
         finish(handle);
       },
     });
@@ -673,6 +728,18 @@ export function createApp(cfg, options = {}) {
       bytes: new Uint8Array(await res.arrayBuffer()),
       mime: (res.headers.get("content-type") || mimeHint).split(";")[0].trim(),
     };
+  }
+
+  async function serveDoc(name) {
+    const file = Bun.file(join(import.meta.dir, "..", "docs", name));
+    if (!(await file.exists())) return json({ error: "docs not found" }, 404);
+    return new Response(file, {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "content-disposition": `inline; filename="${name}"`,
+      },
+    });
   }
 
   async function serveMedia(name) {
@@ -757,19 +824,21 @@ export function createApp(cfg, options = {}) {
     const results = [];
 
     for (let index = 0; index < n; index++) {
-      const prompt = edit ? input.prompt : imagePrompt(input.prompt, input.size);
-      const handle = await openChat({
-        prompt,
-        model,
-        signal: req.signal,
-        webSearch: "off",
-        attachments,
-      });
-      store.markOk(handle.account);
-
-      const images = [];
-      let text = "";
+      const generationStarted = Date.now();
+      let handle = null;
       try {
+        const prompt = edit ? input.prompt : imagePrompt(input.prompt, input.size);
+        handle = await openChat({
+          prompt,
+          model,
+          signal: req.signal,
+          webSearch: "off",
+          attachments,
+        });
+        store.markOk(handle.account);
+
+        const images = [];
+        let text = "";
         const consume = (event) => {
           const err = eventError(event);
           if (err) throw err;
@@ -805,201 +874,30 @@ export function createApp(cfg, options = {}) {
               : { url: `${publicBase}/v1/media/${name}`, revised_prompt: input.prompt },
           );
         }
+        metrics.record({
+          endpoint: "images",
+          model: input.model || cfg.defaultModel,
+          account: handle.account.label,
+          status: "ok",
+          images: images.length,
+          duration_ms: Date.now() - generationStarted,
+        });
+      } catch (err) {
+        metrics.record({
+          endpoint: "images",
+          model: input.model || cfg.defaultModel,
+          account: handle?.account?.label,
+          status: "error",
+          error: err.message,
+          duration_ms: Date.now() - generationStarted,
+        });
+        throw err;
       } finally {
-        finish(handle);
+        if (handle) finish(handle);
       }
     }
 
     return json({ created: Math.floor(Date.now() / 1000), data: results });
-  }
-
-  function publicAccount(account) {
-    const header = store.cookieHeader(account);
-    return {
-      id: account.id,
-      label: account.label,
-      disabled: account.disabled,
-      proxy: account.proxy || null,
-      userAgent: account.userAgent || null,
-      cookieCount: Object.keys(account.cookies).length,
-      cookiesMasked: maskJar(account.cookies),
-      cookieBytes: header.length,
-      createdAt: account.createdAt,
-      updatedAt: account.updatedAt,
-      lastUsedAt: account.lastUsedAt,
-      requests: account.requests,
-      errors: account.errors,
-      inflight: store.inflight.get(account.id) || 0,
-      health: account.health,
-    };
-  }
-
-  async function adminAccounts(req, url) {
-    if (req.method === "GET") {
-      return json({ accounts: store.list().map(publicAccount) });
-    }
-    if (req.method === "POST") {
-      const payload = await req.json().catch(() => null);
-      if (!payload) return json({ error: "invalid JSON body" }, 400);
-      const items = Array.isArray(payload) ? payload : [payload];
-      const created = [];
-      const failed = [];
-      for (const item of items) {
-        try {
-          const account = store.add({
-            label: item.label,
-            cookies: item.cookies ?? item.cookieHeader ?? item.cookie,
-            proxy: item.proxy,
-            userAgent: item.userAgent,
-          });
-          created.push(publicAccount(account));
-        } catch (err) {
-          failed.push({ label: item?.label ?? null, error: err.message });
-        }
-      }
-      return json({ created, failed }, created.length ? 201 : 400);
-    }
-    return json({ error: "method not allowed" }, 405);
-  }
-
-  /**
-   * Sign in to rudder.chat with email/password and store the resulting cookies.
-   * @param {Request} req
-   * @param {string | null} id existing account to refresh, or null to create one
-   */
-  async function adminLogin(req, id = null) {
-    if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
-    const payload = await req.json().catch(() => null);
-    if (!payload) return json({ error: "invalid JSON body" }, 400);
-    try {
-      const { cookies } = await loginToRudder(cfg, {
-        email: payload.email,
-        password: payload.password,
-        next: payload.next,
-      });
-      let account = id ? store.get(id) : null;
-      if (account) {
-        store.update(account.id, { cookies, proxy: payload.proxy });
-        account = store.get(account.id);
-      } else {
-        account = store.add({
-          label: payload.label || payload.email,
-          cookies,
-          proxy: payload.proxy,
-          userAgent: payload.userAgent,
-        });
-      }
-
-      const upstream = new RudderUpstream(account, cfg, {
-        onCookies: (setCookies) => store.mergeCookies(account.id, setCookies),
-      });
-      let user = null;
-      try {
-        const profile = await upstream.me();
-        const raw = profile?.user || profile;
-        user = {
-          id: raw?.id ?? null,
-          email: raw?.email ?? null,
-          name: raw?.name ?? raw?.display_name ?? null,
-        };
-        store.markTest(account, { ok: true, user });
-      } catch (err) {
-        store.markTest(account, { ok: false, error: err.message });
-      }
-      return json({ ok: true, account: publicAccount(store.get(account.id)), user }, id ? 200 : 201);
-    } catch (err) {
-      if (err instanceof LoginError) {
-        return json({ ok: false, error: err.message, code: err.code }, err.status);
-      }
-      throw err;
-    }
-  }
-
-  async function adminAccountById(req, id) {
-    const account = store.get(id);
-    if (!account) return json({ error: "account not found" }, 404);
-    if (req.method === "GET") return json(publicAccount(account));
-
-    if (req.method === "PATCH") {
-      const payload = await req.json().catch(() => ({}));
-      const updated = store.update(id, payload);
-      return json(publicAccount(updated));
-    }
-    if (req.method === "DELETE") {
-      store.remove(id);
-      return json({ ok: true });
-    }
-    if (req.method === "POST") {
-      const upstream = new RudderUpstream(account, cfg, {
-        onCookies: (setCookies) => store.mergeCookies(account.id, setCookies),
-      });
-      try {
-        const profile = await upstream.me();
-        const user = profile?.user || profile;
-        const summary = {
-          id: user?.id ?? null,
-          email: user?.email ?? null,
-          name: user?.name ?? user?.display_name ?? null,
-        };
-        const attest = await upstream.attest().catch(() => null);
-        store.markTest(account, { ok: true, user: summary });
-        return json({
-          ok: true,
-          user: summary,
-          attestation: attest ? "enabled" : "off",
-        });
-      } catch (err) {
-        store.markTest(account, { ok: false, error: err.message });
-        return json({ ok: false, error: err.message }, err.status === 401 ? 401 : 502);
-      }
-    }
-    return json({ error: "method not allowed" }, 405);
-  }
-
-  async function handleAdmin(req, url) {
-    const path = url.pathname;
-    if (path === "/admin" || path === "/admin/") {
-      return json({
-        ok: true,
-        service: "rudder2api",
-        version: cfg.version,
-        endpoints: {
-          status: "GET /admin/status",
-          accounts: "GET|POST /admin/accounts",
-          login: "POST /admin/accounts/login",
-          relogin: "POST /admin/accounts/{id}/login",
-          account: "GET|PATCH|DELETE /admin/accounts/{id}",
-          test: "POST /admin/accounts/{id}",
-          prune: "POST /admin/pool/prune",
-        },
-      });
-    }
-    if (!authorized(req, url)) return json({ error: "unauthorized" }, 401);
-
-    if (path === "/admin/status") {
-      const accounts = store.list();
-      return json({
-        ok: true,
-        version: cfg.version,
-        upstream: cfg.upstream,
-        defaultModel: cfg.defaultModel,
-        accounts: accounts.length,
-        enabled: accounts.filter((a) => !a.disabled).length,
-        healthy: accounts.filter((a) => a.health.status === "ok").length,
-        errors: accounts.filter((a) => a.health.status === "error").length,
-        inflight: [...store.inflight.values()].reduce((a, b) => a + b, 0),
-      });
-    }
-    if (path === "/admin/accounts") return adminAccounts(req, url);
-    if (path === "/admin/accounts/login") return adminLogin(req);
-    const loginMatch = path.match(/^\/admin\/accounts\/([^/]+)\/login$/);
-    if (loginMatch) return adminLogin(req, decodeURIComponent(loginMatch[1]));
-    const match = path.match(/^\/admin\/accounts\/([^/]+)$/);
-    if (match) return adminAccountById(req, decodeURIComponent(match[1]));
-    if (path === "/admin/pool/prune" && req.method === "POST") {
-      return json({ ok: true, changed: store.pruneExpired() });
-    }
-    return json({ error: "not found" }, 404);
   }
 
   /**
@@ -1022,25 +920,30 @@ export function createApp(cfg, options = {}) {
 
     try {
       if (path === "/healthz") return json({ ok: true, version: cfg.version });
-      if (path === "/") {
+      if (path === "/info") {
         return json({
           ok: true,
           service: "rudder2api",
           version: cfg.version,
+          docs: "GET / (Postman collection)",
           endpoints: {
             chat: "POST /v1/chat/completions",
             models: "GET /v1/models",
             images: "POST /v1/images/generations",
             edits: "POST /v1/images/edits",
             media: "GET /v1/media/{name}",
-            admin: "GET /admin",
             health: "GET /healthz",
           },
         });
       }
-      if (path === "/admin" || path === "/admin/" || path.startsWith("/admin/")) {
-        if (!authorized(req, url)) return json({ error: "unauthorized" }, 401);
-        return handleAdmin(req, url);
+      if (
+        (path === "/" || path === "/postman.json") &&
+        req.method === "GET"
+      ) {
+        return serveDoc("postman_collection.json");
+      }
+      if (path === "/postman/environment.json" && req.method === "GET") {
+        return serveDoc("postman_environment.json");
       }
 
       const mediaMatch = path.match(/^\/v1\/media\/([^/]+)$/);
@@ -1107,5 +1010,5 @@ export function createApp(cfg, options = {}) {
     }
   }
 
-  return { fetch: fetchHandler, store };
+  return { fetch: fetchHandler, store, metrics };
 }

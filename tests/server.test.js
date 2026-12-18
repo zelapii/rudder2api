@@ -12,15 +12,6 @@ let cfg;
 let tmp;
 let store;
 
-const LOGIN_PAGE = `<html><body><form action="" encType="multipart/form-data" method="POST">
-<input type="hidden" name="$ACTION_KEY" value="k123"/>
-<input type="hidden" name="device_fingerprint" value=""/>
-<input type="hidden" name="timezone" value=""/>
-<input type="hidden" name="next" value=""/>
-<input type="email" name="email" value=""/>
-<input type="password" name="password"/>
-</form></body></html>`;
-
 const TINY_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -41,18 +32,6 @@ beforeAll(async () => {
       const url = new URL(req.url);
       const path = url.pathname;
 
-      if (path === "/login" && req.method === "GET") {
-        return new Response(LOGIN_PAGE, { headers: { "content-type": "text/html" } });
-      }
-      if (path === "/login" && req.method === "POST") {
-        return new Response(null, {
-          status: 303,
-          headers: { location: "/chat", "set-cookie": "sid=logged-in; Path=/" },
-        });
-      }
-      if (path === "/chat") {
-        return new Response("chat");
-      }
       if (path === "/api/me/profile") {
         return Response.json({ user: { id: "user-1", email: "u@example.com" } });
       }
@@ -182,20 +161,24 @@ describe("gateway", () => {
     expect(res.status).toBe(401);
   });
 
-  test("root and admin index return JSON", async () => {
+  test("root serves the Postman collection, /info serves service info", async () => {
     const root = await app.fetch(new Request("http://local/"));
     expect(root.status).toBe(200);
-    expect((await root.json()).service).toBe("rudder2api");
+    const collection = await root.json();
+    expect(collection.info.schema).toContain("postman");
+    expect(collection.info.name).toBe("rudder2api");
+    expect(collection.item.length).toBeGreaterThan(2);
 
-    const unauthorized = await app.fetch(new Request("http://local/admin"));
-    expect(unauthorized.status).toBe(401);
+    const env = await app.fetch(new Request("http://local/postman/environment.json"));
+    expect(env.status).toBe(200);
+    expect((await env.json()).values.some((v) => v.key === "baseUrl")).toBe(true);
 
-    const admin = await app.fetch(
-      new Request("http://local/admin", { headers: { authorization: "Bearer test-key" } }),
-    );
-    const data = await admin.json();
-    expect(admin.status).toBe(200);
-    expect(data.endpoints.login).toContain("/admin/accounts/login");
+    const info = await app.fetch(new Request("http://local/info"));
+    expect(info.status).toBe(200);
+    expect((await info.json()).endpoints.chat).toContain("/v1/chat");
+
+    const admin = await app.fetch(new Request("http://local/admin"));
+    expect(admin.status).toBe(404);
   });
 
   test("lists models", async () => {
@@ -437,57 +420,12 @@ describe("gateway", () => {
     expect(seen.deletes).toBeGreaterThanOrEqual(2);
   });
 
-  test("admin can add, list and test accounts", async () => {
-    const addRes = await app.fetch(
-      new Request("http://local/admin/accounts", {
-        method: "POST",
-        headers: { authorization: "Bearer test-key", "content-type": "application/json" },
-        body: JSON.stringify({ label: "second", cookies: "sid=second" }),
-      }),
-    );
-    const added = await addRes.json();
-    expect(addRes.status).toBe(201);
-    expect(added.created[0].label).toBe("second");
-
-    const listRes = await app.fetch(
-      new Request("http://local/admin/accounts", {
-        headers: { authorization: "Bearer test-key" },
-      }),
-    );
-    const list = await listRes.json();
-    expect(list.accounts.length).toBe(2);
-    expect(list.accounts[0].cookiesMasked).toBeTruthy();
-    expect(JSON.stringify(list)).not.toContain("test-cookie");
-
-    const id = added.created[0].id;
-    const testRes = await app.fetch(
-      new Request(`http://local/admin/accounts/${id}`, {
-        method: "POST",
-        headers: { authorization: "Bearer test-key" },
-      }),
-    );
-    const tested = await testRes.json();
-    expect(tested.ok).toBe(true);
-    expect(tested.user.email).toBe("u@example.com");
-  });
-
-  test("admin can sign in to rudder.chat and store the cookies", async () => {
-    const res = await app.fetch(
-      new Request("http://local/admin/accounts/login", {
-        method: "POST",
-        headers: { authorization: "Bearer test-key", "content-type": "application/json" },
-        body: JSON.stringify({
-          email: "u@example.com",
-          password: "secret-password",
-          label: "logged-in",
-        }),
-      }),
-    );
-    const data = await res.json();
-    expect(res.status).toBe(201);
-    expect(data.ok).toBe(true);
-    expect(data.user.email).toBe("u@example.com");
-    expect(data.account.label).toBe("logged-in");
-    expect(data.account.cookieCount).toBeGreaterThan(0);
+  test("records usage and logs for completed requests", () => {
+    const logs = app.metrics.list({ limit: 50 });
+    expect(logs.length).toBeGreaterThan(0);
+    expect(logs.some((l) => l.endpoint === "chat" && l.status === "ok")).toBe(true);
+    expect(logs.some((l) => l.endpoint === "images" && l.images >= 1)).toBe(true);
+    expect(logs[0].model).toBeTruthy();
+    expect(app.metrics.snapshot().totals.requests).toBeGreaterThan(0);
   });
 });

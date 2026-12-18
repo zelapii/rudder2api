@@ -13,7 +13,8 @@ It drives the rudder.chat web API with your own signed-in session (browser cooki
 ## Features
 
 - `POST /v1/chat/completions` (streaming SSE and non-streaming) and `GET /v1/models`
-- Multi-account pool with least-busy selection and failover before the first token
+- Multi-account pool with round-robin selection (least in-flight first) and failover
+  before the first token
 - Per-account cookie jar that refreshes itself from upstream `Set-Cookie` headers
 - Per-account HTTP/SOCKS5 proxy support
 - Multi-turn prompts flattened into one upstream message (history is resent by the client)
@@ -26,9 +27,13 @@ It drives the rudder.chat web API with your own signed-in session (browser cooki
   messages are translated to/from a strict JSON protocol the model follows
 - Real token usage from the upstream `done` event
 - Automatic `x-th-ca` attestation when rudder.chat enables it
-- Email/password account login from the CLI or the admin API (the password is
-  used once and never stored)
-- JSON admin API (no bundled web frontend)
+- Email/password account login from the CLI (the password is used once and never
+  stored)
+- CLI account management: cookie import, listing, session tests, per-account proxy
+- Request logs and usage metrics persisted to `data/logs.jsonl`, readable with
+  `--stats` and `--logs`
+- Postman documentation: the main page serves an importable collection, plus an
+  environment file
 - Zero runtime dependencies
 
 ---
@@ -44,7 +49,7 @@ sequenceDiagram
     participant R as rudder.chat
 
     C->>G: POST /v1/chat/completions
-    G->>G: pick least-busy account
+    G->>G: pick account (round robin)
     G->>R: POST /api/direct-chat/sessions {model}
     R-->>G: {session: {id}}
     G->>R: POST /api/direct-chat/stream (SSE)
@@ -92,7 +97,7 @@ sequenceDiagram
     participant G as rudder2api
     participant R as rudder.chat
 
-    U->>G: email + password (CLI or admin API)
+    U->>G: email + password (CLI)
     G->>R: GET /login
     R-->>G: HTML with server-action fields
     G->>R: POST /login (multipart/form-data)
@@ -114,7 +119,7 @@ rudder2api/
 ├── src/
 │   ├── server.js        # Bun.serve entry point
 │   ├── cli.js           # `rudder2api` CLI: serve / --login / --help
-│   ├── app.js           # HTTP router, OpenAI + admin endpoints, image & chat handlers
+│   ├── app.js           # HTTP router, OpenAI endpoints, image & chat handlers
 │   ├── upstream.js      # rudder.chat client: sessions, SSE, uploads, attestation
 │   ├── login.js         # email/password login via the Next.js server action
 │   ├── accounts.js      # account pool, persistence, health, in-flight tracking
@@ -122,6 +127,7 @@ rudder2api/
 │   ├── attachments.js   # attachment sources, size limits, SSRF-guarded downloads
 │   ├── openai.js        # message flattening, model mapping, OpenAI chunk helpers
 │   ├── tools.js         # function-calling emulation (prompt, parser, formatter)
+│   ├── metrics.js       # request logs, usage aggregation, cost estimates
 │   └── config.js        # environment configuration
 ├── tests/
 │   ├── server.test.js       # integration tests with a fake upstream
@@ -129,7 +135,11 @@ rudder2api/
 │   ├── openai.test.js       # message/model/chunk mapping
 │   ├── cookies.test.js      # cookie jar behavior
 │   ├── tools.test.js        # tool prompt, JSON parsing, OpenAI formatting
+│   ├── metrics.test.js      # aggregation, pricing, persistence
 │   └── login.test.js        # login form parsing, multipart, errors
+├── docs/
+│   ├── postman_collection.json    # API documentation as a Postman collection
+│   └── postman_environment.json   # baseUrl / apiKey variables
 ├── deploy/
 │   ├── rudder2api.service   # systemd unit
 │   └── nginx.example.conf   # reverse proxy with SSE-friendly settings
@@ -148,6 +158,7 @@ Runtime data (gitignored):
 data/
 ├── api-key.txt      # generated API key when RUDDER2API_KEY is empty
 ├── accounts.json    # cookies, labels, proxies, health (chmod 0600)
+├── logs.jsonl       # request logs used by --stats / --logs (chmod 0600)
 └── media/           # generated images served by /v1/media
 ```
 
@@ -170,6 +181,7 @@ No npm dependencies are required.
 curl -fsSL https://bun.sh/install | bash   # if Bun is not installed
 git clone <this repository> rudder2api
 cd rudder2api
+bun install
 cp .env.example .env                      # optional
 bun run start                            # or: bun src/cli.js
 ```
@@ -192,31 +204,25 @@ bun src/cli.js --login --email you@example.com --label main
 The password prompt is hidden in a terminal. The password is used once and is
 not stored; only the resulting session cookies are saved.
 
-Option B - Admin API:
+Option B - Import a cookie header (needed for captcha/PIN/OAuth logins): log in
+at rudder.chat in a browser, copy the `Cookie` header from a
+`/api/direct-chat/stream` request in DevTools -> Network, then:
 
 ```bash
-curl -X POST http://127.0.0.1:18620/admin/accounts/login \
-  -H "Authorization: Bearer $RUDDER2API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"email": "you@example.com", "password": "...", "label": "main"}'
+bun src/cli.js --import --label browser
+# prompts: Label: browser
+#          Cookie header: <paste, hidden>
 ```
 
-Option C - Manual cookie header (needed for captcha/PIN/OAuth logins): log in at
-rudder.chat in a browser, copy the `Cookie` header from a `/api/direct-chat/stream`
-request in DevTools -> Network, then:
-
-```bash
-curl -X POST http://127.0.0.1:18620/admin/accounts \
-  -H "Authorization: Bearer $RUDDER2API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"label": "browser", "cookies": "name=value; other=value"}'
-```
+Both `--login` and `--import` accept `--proxy http://user:pass@host:8080` or
+`--proxy socks5://host:1080`.
 
 ### 3. Test the account
 
 ```bash
-curl -X POST http://127.0.0.1:18620/admin/accounts/<id> \
-  -H "Authorization: Bearer $RUDDER2API_KEY"
+bun src/cli.js --accounts          # list saved accounts
+bun src/cli.js --test              # test every account
+bun src/cli.js --test mrayhan      # by label or id prefix
 ```
 
 ### 4. Make your first request
@@ -235,6 +241,20 @@ curl http://127.0.0.1:18620/v1/chat/completions \
 ---
 
 ## Usage
+
+### Postman documentation
+
+The main page (`GET /`) returns a Postman collection, and
+`GET /postman/environment.json` returns a matching environment. To use them:
+
+1. Open Postman -> Import -> paste `http://127.0.0.1:18620/` (or upload the file).
+2. Import `http://127.0.0.1:18620/postman/environment.json` as an environment.
+3. Set `apiKey` to your `RUDDER2API_KEY` (and `baseUrl` if the gateway is elsewhere).
+4. Open the collection -> **View documentation** for the generated docs, or send
+   requests directly from the folders (Chat, Images, Media, Models, Service).
+
+The collection covers chat (text, streaming, attachments, tools, web search),
+image generation/editing, media, models, and health/info.
 
 ### Chat completions
 
@@ -433,27 +453,15 @@ bun src/cli.js              # start the gateway
 bun src/cli.js --serve      # same, explicit
 bun src/cli.js --login      # prompt email/password, save account
 bun src/cli.js --login --email you@example.com --password '...' --label main
+bun src/cli.js --import          # paste a cookie header
+bun src/cli.js --accounts        # list accounts
+bun src/cli.js --test [id]       # test one or all accounts
+bun src/cli.js --stats           # usage + estimated cost
+bun src/cli.js --logs 50         # latest request logs
 bun src/cli.js --help
 ```
 
 After `bun link`, the same commands are available as `rudder2api`.
-
-### Admin API
-
-All admin routes require `Authorization: Bearer <key>` (or `x-api-key`).
-
-| Method | Path | Description |
-| --- | --- | --- |
-| GET | `/admin/status` | Version, upstream, pool counters |
-| GET | `/admin/accounts` | List accounts (cookies masked) |
-| POST | `/admin/accounts` | Add one or many `{label, cookies, proxy?, userAgent?}` |
-| POST | `/admin/accounts/login` | Login `{email, password, label?, proxy?}` and save cookies |
-| POST | `/admin/accounts/{id}/login` | Re-login and refresh that account |
-| GET | `/admin/accounts/{id}` | Account details |
-| PATCH | `/admin/accounts/{id}` | `{label?, disabled?, proxy?, userAgent?, cookies?}` |
-| DELETE | `/admin/accounts/{id}` | Remove account |
-| POST | `/admin/accounts/{id}` | Test the session against rudder.chat |
-| POST | `/admin/pool/prune` | Drop expired cookies |
 
 ### Public endpoints
 
@@ -461,8 +469,10 @@ All admin routes require `Authorization: Bearer <key>` (or `x-api-key`).
 | --- | --- | --- |
 | GET | `/healthz` | none |
 | GET | `/v1/media/{name}` | none |
-| GET | `/` | none (JSON service info) |
-| GET | `/admin` | key (JSON index of admin routes) |
+| GET | `/` | none (Postman collection JSON) |
+| GET | `/postman/environment.json` | none (Postman environment) |
+| GET | `/info` | none (JSON service info) |
+| GET | `/info` | none (JSON service info) |
 
 `/v1/*` accepts `Authorization: Bearer`, `x-api-key`, or `?key=` (the query form
 is supported for compatibility but discouraged because URLs end up in logs).
@@ -477,7 +487,8 @@ All settings come from environment variables (`.env` is loaded automatically by 
 | --- | --- | --- |
 | `RUDDER2API_HOST` | `127.0.0.1` | Listen address |
 | `RUDDER2API_PORT` | `18620` | Listen port |
-| `RUDDER2API_KEY` | generated | API key for `/v1` and `/admin` |
+| `RUDDER2API_KEY` | generated | API key for `/v1` |
+| `RUDDER2API_PRICING` | none | Cost estimate: `model=inputPer1M/outputPer1M/perImage` |
 | `RUDDER2API_UPSTREAM` | `https://rudder.chat` | Upstream origin |
 | `RUDDER2API_STORAGE_ORIGIN` | `https://auth.tokenharbor.ai` | Storage origin for attachment uploads |
 | `RUDDER2API_PUBLIC_URL` | request origin | Base URL used in generated media links |
@@ -524,19 +535,22 @@ proxy_buffering off;
 ```
 
 If you expose the gateway publicly, put a separate front key in the reverse
-proxy and keep the admin key private (see Security).
+proxy and keep the API key private (see Security).
 
 ---
 
 ## Security
 
-- **Keep the API key secret.** It protects both `/v1` and `/admin`. Prefer the
+- **Keep the API key secret.** It protects `/v1`. Prefer the
   `Authorization` header over `?key=`.
+- **Logs contain metadata, not prompts.** `data/logs.jsonl` stores endpoint, model,
+  account label, token counts, cost, duration, and error messages - never message
+  content - but treat it as sensitive anyway.
 - **Cookies are credentials.** `data/accounts.json` contains full session cookies
   (written with mode `0600`). Protect it, never commit it, and back it up carefully.
 - **Passwords are not stored.** Login uses the password once and saves only the
   cookies. Do not pass `--password` on shared machines; prefer the hidden prompt.
-- **Bind to localhost by default.** `127.0.0.1` keeps the admin API off the network.
+- **Bind to localhost by default.** `127.0.0.1` keeps the API off the network.
   If you need remote access, use a reverse proxy with its own key and only expose
   `/v1/*`, or use an SSH tunnel.
 - **`/v1/media/*` is public** by design, so image links work in plain clients.
@@ -581,6 +595,9 @@ proxy and keep the admin key private (see Security).
 - If attestation requires Turnstile, requests may fail; the gateway can compute the
   HMAC but cannot solve a captcha.
 - Rate limits are per account, forwarded as HTTP 429.
+- Cost is an estimate based only on `RUDDER2API_PRICING` (default $0) and the
+  token counts reported upstream; it is not billing data.
+- Usage aggregates cover the retained log window (the latest 5000 requests).
 
 ---
 
@@ -595,6 +612,7 @@ proxy and keep the admin key private (see Security).
 | `captcha_required` on login | Turnstile is enforced | Log in in a browser, import the cookie header |
 | PIN/2FA requested | Account uses a one-time PIN | Log in in a browser, import the cookie header |
 | `502 upstream error` | Upstream changed or generation refused | Check the message, retry, update |
+| Usage/cost stays zero | No requests yet or no pricing configured | Send a request; set `RUDDER2API_PRICING` |
 | Streaming stalls behind a proxy | Buffering | Set `proxy_buffering off` and long timeouts |
 | Media link 404 | Old build or session deleted too early | Update to the latest version |
 | Cookie import fails | Wrong cookie header or gateway unreachable | Re-copy the `Cookie` header, check the URL and key |
@@ -604,7 +622,7 @@ proxy and keep the admin key private (see Security).
 ## Development and testing
 
 ```bash
-bun test                 # 48 tests, no real account needed
+bun test                 # 51 tests, no real account needed
 bun test tests/server.test.js
 ```
 

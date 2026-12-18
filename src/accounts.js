@@ -31,6 +31,7 @@ export class AccountStore {
     this.accounts = [];
     /** @type {Map<string, number>} */
     this.inflight = new Map();
+    this._rr = 0;
     this._saveTimer = null;
     this._dirty = false;
     this.load();
@@ -200,28 +201,31 @@ export class AccountStore {
   }
 
   /**
-   * Pick the least busy healthy account.
+   * Round-robin across healthy accounts, preferring the lowest in-flight count.
    * @param {Set<string>} [exclude]
    */
   pick(exclude = new Set()) {
-    const candidates = this.accounts.filter(
+    const eligible = this.accounts.filter(
       (a) => !a.disabled && !exclude.has(a.id) && Object.keys(a.cookies).length > 0,
     );
-    if (!candidates.length) return null;
-    const score = (a) => {
-      const inflight = this.inflight.get(a.id) || 0;
-      const unhealthy = a.health.status === "error" ? 1 : 0;
-      return [unhealthy, inflight, a.lastUsedAt] ;
-    };
-    candidates.sort((a, b) => {
-      const sa = score(a);
-      const sb = score(b);
-      for (let i = 0; i < sa.length; i++) {
-        if (sa[i] !== sb[i]) return sa[i] - sb[i];
-      }
-      return 0;
-    });
-    return candidates[0];
+    if (!eligible.length) return null;
+
+    const healthy = eligible.some((a) => a.health.status !== "error")
+      ? eligible.filter((a) => a.health.status !== "error")
+      : eligible;
+    const minInflight = Math.min(...healthy.map((a) => this.inflight.get(a.id) || 0));
+    const candidates = new Set(
+      healthy.filter((a) => (this.inflight.get(a.id) || 0) === minInflight),
+    );
+
+    for (let i = 0; i < this.accounts.length; i++) {
+      const index = (this._rr + i) % this.accounts.length;
+      const account = this.accounts[index];
+      if (!candidates.has(account)) continue;
+      this._rr = (index + 1) % this.accounts.length;
+      return account;
+    }
+    return healthy[0];
   }
 
   markTest(account, result) {

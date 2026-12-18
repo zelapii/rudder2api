@@ -21,6 +21,25 @@ const DEFAULT_MODEL_DESCRIPTIONS = {
   auto: "Automatic routing to the best available model",
 };
 
+/**
+ * `model=inputPer1M/outputPer1M/perImage;model2=...`
+ * @param {string | undefined} value
+ */
+function parsePricing(value) {
+  const out = {};
+  for (const item of String(value || "").split(";")) {
+    const eq = item.indexOf("=");
+    if (eq <= 0) continue;
+    const id = item.slice(0, eq).trim();
+    const [input, output, image] = item
+      .slice(eq + 1)
+      .split("/")
+      .map((n) => Number(n) || 0);
+    out[id] = { input, output, image };
+  }
+  return out;
+}
+
 function parseDescriptions(value) {
   const out = {};
   for (const item of String(value || "").split(";")) {
@@ -75,6 +94,7 @@ export function loadConfig(env = process.env) {
       ...DEFAULT_MODEL_DESCRIPTIONS,
       ...parseDescriptions(env.RUDDER2API_MODEL_DESCRIPTIONS),
     },
+    pricing: parsePricing(env.RUDDER2API_PRICING),
     dataDir,
     keepSessions: bool(env.RUDDER2API_KEEP_SESSIONS, false),
     timeoutMs: int(env.RUDDER2API_TIMEOUT_MS, 600_000),
