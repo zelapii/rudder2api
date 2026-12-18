@@ -35,6 +35,12 @@ beforeAll(async () => {
       if (path === "/api/me/profile") {
         return Response.json({ user: { id: "user-1", email: "u@example.com" } });
       }
+      if (path === "/api/miniapps" && req.method === "GET") {
+        return Response.json({ apps: [{ slug: "one", title: "One" }] });
+      }
+      if (path === "/api/miniapps/one" && req.method === "GET") {
+        return Response.json({ app: { slug: "one", title: "One" }, your_role: "owner" });
+      }
       if (path === "/api/chat/attest") {
         return Response.json({ off: true });
       }
@@ -130,6 +136,7 @@ beforeAll(async () => {
     RUDDER2API_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
     RUDDER2API_STORAGE_ORIGIN: `http://127.0.0.1:${upstream.port}`,
     RUDDER2API_KEEP_SESSIONS: "0",
+    RUDDER2API_UPDATE_CHECK: "0",
   });
   store = new AccountStore(cfg.dataDir);
   store.add({ label: "test", cookies: "sid=test-cookie" });
@@ -179,6 +186,20 @@ describe("gateway", () => {
 
     const admin = await app.fetch(new Request("http://local/admin"));
     expect(admin.status).toBe(404);
+  });
+
+  test("lists apps and app detail from upstream", async () => {
+    const headers = { authorization: "Bearer test-key" };
+    const list = await app.fetch(new Request("http://local/v1/apps", { headers }));
+    const data = await list.json();
+    expect(list.status).toBe(200);
+    expect(data.apps[0].slug).toBe("one");
+
+    const detail = await app.fetch(new Request("http://local/v1/apps/one", { headers }));
+    const detailData = await detail.json();
+    expect(detail.status).toBe(200);
+    expect(detailData.app.title).toBe("One");
+    expect(detailData.your_role).toBe("owner");
   });
 
   test("lists models", async () => {

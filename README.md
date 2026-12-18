@@ -34,6 +34,10 @@ It drives the rudder.chat web API with your own signed-in session (browser cooki
   `--stats` and `--logs`
 - Postman documentation: the main page serves an importable collection, plus an
   environment file
+- Update guard: compares the running version with the latest GitHub release and
+  blocks every API route with an update notice when the deployment is outdated
+- `GET /v1/apps` and `/v1/apps/{slug}`: the rudder.chat apps page (mini apps)
+  proxied through the account pool, plus upstream chat sessions in `--stats`
 - Zero runtime dependencies
 
 ---
@@ -242,6 +246,20 @@ curl http://127.0.0.1:18620/v1/chat/completions \
 
 ## Usage
 
+### Apps
+
+```bash
+curl http://127.0.0.1:18620/v1/apps \
+  -H "Authorization: Bearer $RUDDER2API_KEY"
+
+curl http://127.0.0.1:18620/v1/apps/my-app \
+  -H "Authorization: Bearer $RUDDER2API_KEY"
+```
+
+These proxy `GET /api/miniapps` and `GET /api/miniapps/{slug}` from rudder.chat
+using a pooled account, so the payload matches the upstream shape (`{apps:[...]}`
+and `{app:{...}, your_role}`).
+
 ### Postman documentation
 
 The main page (`GET /`) returns a Postman collection, and
@@ -254,7 +272,7 @@ The main page (`GET /`) returns a Postman collection, and
    requests directly from the folders (Chat, Images, Media, Models, Service).
 
 The collection covers chat (text, streaming, attachments, tools, web search),
-image generation/editing, media, models, and health/info.
+apps, image generation/editing, media, models, and health/info.
 
 ### Chat completions
 
@@ -456,7 +474,7 @@ bun src/cli.js --login --email you@example.com --password '...' --label main
 bun src/cli.js --import          # paste a cookie header
 bun src/cli.js --accounts        # list accounts
 bun src/cli.js --test [id]       # test one or all accounts
-bun src/cli.js --stats           # usage + estimated cost
+bun src/cli.js --stats           # local usage + upstream chat sessions
 bun src/cli.js --logs 50         # latest request logs
 bun src/cli.js --help
 ```
@@ -489,6 +507,9 @@ All settings come from environment variables (`.env` is loaded automatically by 
 | `RUDDER2API_PORT` | `18620` | Listen port |
 | `RUDDER2API_KEY` | generated | API key for `/v1` |
 | `RUDDER2API_PRICING` | none | Cost estimate: `model=inputPer1M/outputPer1M/perImage` |
+| `RUDDER2API_UPDATE_CHECK` | `1` | Enable the GitHub update guard |
+| `RUDDER2API_UPDATE_REPO` | `zelapii/rudder2api` | Repository whose latest release is checked |
+| `RUDDER2API_UPDATE_TIMEOUT_MS` | `8000` | GitHub request timeout |
 | `RUDDER2API_UPSTREAM` | `https://rudder.chat` | Upstream origin |
 | `RUDDER2API_STORAGE_ORIGIN` | `https://auth.tokenharbor.ai` | Storage origin for attachment uploads |
 | `RUDDER2API_PUBLIC_URL` | request origin | Base URL used in generated media links |
@@ -564,6 +585,18 @@ proxy and keep the API key private (see Security).
   challenges still require a real browser.
 
 ---
+
+## Updates
+
+On each API request the gateway checks (cached for 10 minutes) the latest GitHub
+release of `zelapii/rudder2api`. If that release is newer than the running
+version, every route answers HTTP 503 with:
+
+> Please update to ensure a smooth experience; the service cannot be used until you perform the update.
+
+The response also carries `x-rudder2api-latest-version`. If GitHub is
+unreachable the check fails open and the service keeps working. Disable it with
+`RUDDER2API_UPDATE_CHECK=0`, or point it at a fork with `RUDDER2API_UPDATE_REPO`.
 
 ## Warnings
 
@@ -642,7 +675,7 @@ gh release create vX.Y.Z --generate-notes
 ## Development and testing
 
 ```bash
-bun test                 # 51 tests, no real account needed
+bun test                 # 59 tests, no real account needed
 bun test tests/server.test.js
 ```
 

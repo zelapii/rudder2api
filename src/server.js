@@ -12,5 +12,5 @@ const server = Bun.serve({
 });
 
 console.log(`rudder2api v${CFG.version} listening on http://${server.hostname}:${server.port}`);
-console.log(`admin: http://${server.hostname}:${server.port}/admin`);
+console.log(`docs: http://${server.hostname}:${server.port}/ (Postman collection)`);
 console.log(`api key: ${CFG.key.slice(0, 6)}… (set RUDDER2API_KEY or see data/api-key.txt)`);

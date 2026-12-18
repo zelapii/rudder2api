@@ -10,6 +10,7 @@ import {
   parseDataUrl,
 } from "./attachments.js";
 import { Metrics } from "./metrics.js";
+import { UPDATE_MESSAGE, UpdateChecker } from "./update.js";
 import {
   buildToolPrompt,
   normalizeTools,
@@ -130,6 +131,7 @@ function eventError(event) {
 export function createApp(cfg, options = {}) {
   const store = options.store || new AccountStore(cfg.dataDir);
   const metrics = options.metrics || new Metrics(cfg.dataDir, { pricing: cfg.pricing });
+  const updateChecker = options.updateChecker || new UpdateChecker(cfg);
   function authorized(req, url) {
     if (!cfg.key) return true;
     const header = req.headers.get("authorization") || "";
@@ -227,6 +229,29 @@ export function createApp(cfg, options = {}) {
         }
         throw err;
       }
+    }
+  }
+
+  /**
+   * GET an upstream JSON endpoint with a pooled account.
+   * @param {string} path
+   * @param {AbortSignal} [signal]
+   */
+  async function upstreamJson(path, signal) {
+    const account = store.pick();
+    if (!account) throw new NoAccountsError();
+    store.acquire(account);
+    const upstream = new RudderUpstream(account, cfg, {
+      onCookies: (setCookies) => store.mergeCookies(account.id, setCookies),
+    });
+    try {
+      const response = await upstream.request(path, { signal, json: true });
+      return await response.json();
+    } catch (err) {
+      if (err instanceof AuthError) store.markError(account, err.message);
+      throw err;
+    } finally {
+      store.release(account);
     }
   }
 
@@ -918,6 +943,18 @@ export function createApp(cfg, options = {}) {
       });
     }
 
+    const update = await updateChecker.check();
+    if (update.outdated) {
+      return json(
+        openaiError(UPDATE_MESSAGE, {
+          type: "service_unavailable",
+          code: "update_required",
+        }),
+        503,
+        { "x-rudder2api-latest-version": update.latest || "" },
+      );
+    }
+
     try {
       if (path === "/healthz") return json({ ok: true, version: cfg.version });
       if (path === "/info") {
@@ -928,6 +965,7 @@ export function createApp(cfg, options = {}) {
           docs: "GET / (Postman collection)",
           endpoints: {
             chat: "POST /v1/chat/completions",
+            apps: "GET /v1/apps",
             models: "GET /v1/models",
             images: "POST /v1/images/generations",
             edits: "POST /v1/images/edits",
@@ -972,6 +1010,15 @@ export function createApp(cfg, options = {}) {
           const body = await req.json().catch(() => null);
           if (!body) return json(openaiError("invalid JSON body", { type: "invalid_request_error" }), 400);
           return await handleChat(req, body);
+        }
+
+        if (path === "/v1/apps" && req.method === "GET") {
+          return json(await upstreamJson("/api/miniapps", req.signal));
+        }
+        const appsMatch = path.match(/^\/v1\/apps\/([^/]+)$/);
+        if (appsMatch && req.method === "GET") {
+          const slug = encodeURIComponent(decodeURIComponent(appsMatch[1]));
+          return json(await upstreamJson(`/api/miniapps/${slug}`, req.signal));
         }
 
         if (path === "/v1/images/generations" && req.method === "POST") {

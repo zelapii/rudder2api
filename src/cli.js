@@ -184,7 +184,7 @@ async function runTest(target) {
   }
 }
 
-function runStats() {
+async function runStats() {
   const cfg = loadConfig();
   const metrics = new Metrics(cfg.dataDir, { pricing: cfg.pricing });
   const snapshot = metrics.snapshot();
@@ -201,6 +201,29 @@ function runStats() {
     console.log(
       `  account ${a.account}: ${a.requests} req, ${a.prompt_tokens + a.completion_tokens} tok, $${a.cost.toFixed(4)}`,
     );
+  }
+
+  const store = new AccountStore(cfg.dataDir);
+  const account = store.pick();
+  if (!account) {
+    console.log("chat sessions: no account saved");
+    return;
+  }
+  const upstream = new RudderUpstream(account, cfg, {
+    onCookies: (setCookies) => store.mergeCookies(account.id, setCookies),
+  });
+  try {
+    const data = await upstream.listSessions(AbortSignal.timeout(10_000));
+    const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+    console.log(`chat sessions: ${sessions.length}`);
+    for (const item of sessions.slice(0, 5)) {
+      const when = item.updated_at || item.created_at || "";
+      console.log(`  ${item.title || "(untitled)"} · ${item.model || "?"}${when ? ` · ${when}` : ""}`);
+    }
+  } catch (err) {
+    console.log(`chat sessions: unavailable (${err.message})`);
+  } finally {
+    store.persistNow();
   }
 }
 
@@ -253,7 +276,7 @@ if (flag(args, "--help") || flag(args, "-h")) {
 } else if (flag(args, "--test")) {
   await runTest(option(args, "--test"));
 } else if (flag(args, "--stats")) {
-  runStats();
+  await runStats();
 } else if (flag(args, "--logs")) {
   const raw = option(args, "--logs");
   runLogs(/^\d+$/.test(raw || "") ? Number(raw) : 20);

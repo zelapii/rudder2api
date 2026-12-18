@@ -335,6 +335,12 @@ export class RudderUpstream {
     return data?.url || null;
   }
 
+  /** @param {AbortSignal} [signal] */
+  async listSessions(signal) {
+    const response = await this.request("/api/direct-chat/sessions", { signal, json: true });
+    return response.json();
+  }
+
   /** @param {string} id */
   async deleteSession(id, signal) {
     await this.request(`/api/direct-chat/sessions/${encodeURIComponent(id)}`, {

@@ -26,6 +26,10 @@
     {
       "key": "mediaName",
       "value": "img_example.png"
+    },
+    {
+      "key": "appSlug",
+      "value": "my-app"
     }
   ],
   "item": [
@@ -216,6 +220,51 @@
               ]
             },
             "description": "Web search is on by default (`auto`). Disable with `\"web_search\": false` or `\"web_search_options\": null`. Sources come back as `message.annotations` entries of type `url_citation` (streamed as `delta.annotations`)."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Apps",
+      "description": "Mini apps from the rudder.chat apps page (proxied from /api/miniapps).",
+      "item": [
+        {
+          "name": "List apps",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/apps",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "apps"
+              ]
+            },
+            "description": "Returns the upstream payload, e.g. {\"apps\":[{slug,title,...}]}."
+          },
+          "response": []
+        },
+        {
+          "name": "App detail",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/apps/{{appSlug}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "apps",
+                "{{appSlug}}"
+              ]
+            },
+            "description": "Returns {app, your_role, ...} for one mini app."
           },
           "response": []
         }
