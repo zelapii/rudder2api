@@ -182,6 +182,22 @@ describe("gateway", () => {
     expect(res.status).toBe(401);
   });
 
+  test("root and admin index return JSON", async () => {
+    const root = await app.fetch(new Request("http://local/"));
+    expect(root.status).toBe(200);
+    expect((await root.json()).service).toBe("rudder2api");
+
+    const unauthorized = await app.fetch(new Request("http://local/admin"));
+    expect(unauthorized.status).toBe(401);
+
+    const admin = await app.fetch(
+      new Request("http://local/admin", { headers: { authorization: "Bearer test-key" } }),
+    );
+    const data = await admin.json();
+    expect(admin.status).toBe(200);
+    expect(data.endpoints.login).toContain("/admin/accounts/login");
+  });
+
   test("lists models", async () => {
     const res = await app.fetch(
       new Request("http://local/v1/models", {
@@ -191,7 +207,9 @@ describe("gateway", () => {
     const data = await res.json();
     expect(res.status).toBe(200);
     expect(data.object).toBe("list");
-    expect(data.data.some((m) => m.id === "th-rudder:free")).toBe(true);
+    const free = data.data.find((m) => m.id === "th-rudder:free");
+    expect(free).toBeTruthy();
+    expect(free.description).toContain("free-tier");
   });
 
   test("non-streaming completion", async () => {

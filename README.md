@@ -26,10 +26,9 @@ It drives the rudder.chat web API with your own signed-in session (browser cooki
   messages are translated to/from a strict JSON protocol the model follows
 - Real token usage from the upstream `done` event
 - Automatic `x-th-ca` attestation when rudder.chat enables it
-- Email/password account login from the CLI or the admin panel (the password is
+- Email/password account login from the CLI or the admin API (the password is
   used once and never stored)
-- Chrome/Edge extension to import cookies, including `HttpOnly` ones
-- Web admin panel and a JSON admin API
+- JSON admin API (no bundled web frontend)
 - Zero runtime dependencies
 
 ---
@@ -104,7 +103,7 @@ sequenceDiagram
 ```
 
 If rudder.chat asks for a captcha, a PIN, or OAuth, log in in a real browser and
-import cookies with the extension instead.
+import the cookie header manually instead.
 
 ---
 
@@ -124,12 +123,6 @@ rudder2api/
 │   ├── openai.js        # message flattening, model mapping, OpenAI chunk helpers
 │   ├── tools.js         # function-calling emulation (prompt, parser, formatter)
 │   └── config.js        # environment configuration
-├── web/
-│   └── admin.html       # dark admin panel (accounts, login, status)
-├── extension/           # Chrome/Edge MV3 cookie importer
-│   ├── manifest.json
-│   ├── popup.html
-│   └── popup.js
 ├── tests/
 │   ├── server.test.js       # integration tests with a fake upstream
 │   ├── attachments.test.js  # SSRF, data URLs, mime, limits
@@ -164,7 +157,6 @@ data/
 
 - [Bun](https://bun.sh) >= 1.1 (tested with Bun 1.4.5)
 - A rudder.chat account
-- Optional: Chromium/Chrome/Edge if you want to use the cookie importer extension
 
 No npm dependencies are required.
 
@@ -200,25 +192,27 @@ bun src/cli.js --login --email you@example.com --label main
 The password prompt is hidden in a terminal. The password is used once and is
 not stored; only the resulting session cookies are saved.
 
-Option B - Admin panel:
+Option B - Admin API:
 
-1. Open `http://127.0.0.1:18620/admin`
-2. Paste the API key (saved in your browser's localStorage)
-3. Use the "Login to rudder.chat" card, or paste a cookie header under "Add account"
+```bash
+curl -X POST http://127.0.0.1:18620/admin/accounts/login \
+  -H "Authorization: Bearer $RUDDER2API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"email": "you@example.com", "password": "...", "label": "main"}'
+```
 
-Option C - Browser extension (works with captcha/PIN/OAuth logins):
+Option C - Manual cookie header (needed for captcha/PIN/OAuth logins): log in at
+rudder.chat in a browser, copy the `Cookie` header from a `/api/direct-chat/stream`
+request in DevTools -> Network, then:
 
-1. Open `chrome://extensions` (or `edge://extensions`) and enable Developer mode
-2. Click "Load unpacked" and select the `extension/` folder
-3. Log in to rudder.chat in that browser
-4. Click the extension icon, enter the gateway URL and API key, and import
-
-Option D - Manual cookie header: copy the `Cookie` header from a
-`/api/direct-chat/stream` request in DevTools -> Network and paste it into the admin panel.
+```bash
+curl -X POST http://127.0.0.1:18620/admin/accounts \
+  -H "Authorization: Bearer $RUDDER2API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"label": "browser", "cookies": "name=value; other=value"}'
+```
 
 ### 3. Test the account
-
-In the admin panel click **Test**, or:
 
 ```bash
 curl -X POST http://127.0.0.1:18620/admin/accounts/<id> \
@@ -467,8 +461,8 @@ All admin routes require `Authorization: Bearer <key>` (or `x-api-key`).
 | --- | --- | --- |
 | GET | `/healthz` | none |
 | GET | `/v1/media/{name}` | none |
-| GET | `/` | none (redirects to `/admin`) |
-| GET | `/admin` | none (HTML shell; API calls need the key) |
+| GET | `/` | none (JSON service info) |
+| GET | `/admin` | key (JSON index of admin routes) |
 
 `/v1/*` accepts `Authorization: Bearer`, `x-api-key`, or `?key=` (the query form
 is supported for compatibility but discouraged because URLs end up in logs).
@@ -490,6 +484,7 @@ All settings come from environment variables (`.env` is loaded automatically by 
 | `RUDDER2API_MAX_BODY_MB` | `256` | Max request body size |
 | `RUDDER2API_MODEL` | `th-rudder:free` | Default upstream model |
 | `RUDDER2API_MODELS` | `th-rudder:free,th-rudder:pro,rudder,auto` | Models advertised by `/v1/models` |
+| `RUDDER2API_MODEL_DESCRIPTIONS` | built-in map | Extra model descriptions: `id=text;id2=text2` |
 | `RUDDER2API_DATA_DIR` | `./data` | Accounts, key, and media |
 | `RUDDER2API_KEEP_SESSIONS` | `0` | Keep upstream sessions after requests |
 | `RUDDER2API_TIMEOUT_MS` | `600000` | Upstream request timeout |
@@ -586,7 +581,6 @@ proxy and keep the admin key private (see Security).
 - If attestation requires Turnstile, requests may fail; the gateway can compute the
   HMAC but cannot solve a captcha.
 - Rate limits are per account, forwarded as HTTP 429.
-- The extension needs to be reloaded manually after updates.
 
 ---
 
@@ -598,19 +592,19 @@ proxy and keep the admin key private (see Security).
 | `503 no usable account` | Pool empty or all accounts disabled | Add an account and test it |
 | `503 upstream session rejected` | Cookies expired or revoked | Re-login or re-import cookies |
 | `429` | Upstream rate limit / too fast | Wait, or add more accounts |
-| `captcha_required` on login | Turnstile is enforced | Use the browser extension |
-| PIN/2FA requested | Account uses a one-time PIN | Use the browser extension |
+| `captcha_required` on login | Turnstile is enforced | Log in in a browser, import the cookie header |
+| PIN/2FA requested | Account uses a one-time PIN | Log in in a browser, import the cookie header |
 | `502 upstream error` | Upstream changed or generation refused | Check the message, retry, update |
 | Streaming stalls behind a proxy | Buffering | Set `proxy_buffering off` and long timeouts |
 | Media link 404 | Old build or session deleted too early | Update to the latest version |
-| Extension import fails | Wrong URL/key or gateway unreachable | Check the URL, key, and network |
+| Cookie import fails | Wrong cookie header or gateway unreachable | Re-copy the `Cookie` header, check the URL and key |
 
 ---
 
 ## Development and testing
 
 ```bash
-bun test                 # 47 tests, no real account needed
+bun test                 # 48 tests, no real account needed
 bun test tests/server.test.js
 ```
 

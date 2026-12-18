@@ -14,6 +14,23 @@ function int(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+const DEFAULT_MODEL_DESCRIPTIONS = {
+  "th-rudder:free": "Rudder free-tier model: text, vision, image generation and web search",
+  "th-rudder:pro": "Rudder pro-tier model",
+  rudder: "Alias for the default Rudder model",
+  auto: "Automatic routing to the best available model",
+};
+
+function parseDescriptions(value) {
+  const out = {};
+  for (const item of String(value || "").split(";")) {
+    const eq = item.indexOf("=");
+    if (eq <= 0) continue;
+    out[item.slice(0, eq).trim()] = item.slice(eq + 1).trim();
+  }
+  return out;
+}
+
 /**
  * Build a config object. Tests pass overrides instead of touching process.env.
  * @param {Record<string, string | undefined>} [env]
@@ -54,6 +71,10 @@ export function loadConfig(env = process.env) {
     maxBodyBytes: int(env.RUDDER2API_MAX_BODY_MB, 256) * 1024 * 1024,
     defaultModel: env.RUDDER2API_MODEL || "th-rudder:free",
     models,
+    modelDescriptions: {
+      ...DEFAULT_MODEL_DESCRIPTIONS,
+      ...parseDescriptions(env.RUDDER2API_MODEL_DESCRIPTIONS),
+    },
     dataDir,
     keepSessions: bool(env.RUDDER2API_KEEP_SESSIONS, false),
     timeoutMs: int(env.RUDDER2API_TIMEOUT_MS, 600_000),

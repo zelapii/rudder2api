@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { AccountStore } from "./accounts.js";
 import {
@@ -130,7 +130,6 @@ function eventError(event) {
  */
 export function createApp(cfg, options = {}) {
   const store = options.store || new AccountStore(cfg.dataDir);
-  const adminHtmlPath = join(import.meta.dir, "..", "web", "admin.html");
 
   function authorized(req, url) {
     if (!cfg.key) return true;
@@ -960,9 +959,19 @@ export function createApp(cfg, options = {}) {
   async function handleAdmin(req, url) {
     const path = url.pathname;
     if (path === "/admin" || path === "/admin/") {
-      if (!existsSync(adminHtmlPath)) return new Response("admin page missing", { status: 500 });
-      return new Response(Bun.file(adminHtmlPath), {
-        headers: { "content-type": "text/html; charset=utf-8" },
+      return json({
+        ok: true,
+        service: "rudder2api",
+        version: cfg.version,
+        endpoints: {
+          status: "GET /admin/status",
+          accounts: "GET|POST /admin/accounts",
+          login: "POST /admin/accounts/login",
+          relogin: "POST /admin/accounts/{id}/login",
+          account: "GET|PATCH|DELETE /admin/accounts/{id}",
+          test: "POST /admin/accounts/{id}",
+          prune: "POST /admin/pool/prune",
+        },
       });
     }
     if (!authorized(req, url)) return json({ error: "unauthorized" }, 401);
@@ -1013,11 +1022,23 @@ export function createApp(cfg, options = {}) {
 
     try {
       if (path === "/healthz") return json({ ok: true, version: cfg.version });
-      if (path === "/" ) {
-        return Response.redirect(new URL("/admin", url.origin).toString(), 302);
+      if (path === "/") {
+        return json({
+          ok: true,
+          service: "rudder2api",
+          version: cfg.version,
+          endpoints: {
+            chat: "POST /v1/chat/completions",
+            models: "GET /v1/models",
+            images: "POST /v1/images/generations",
+            edits: "POST /v1/images/edits",
+            media: "GET /v1/media/{name}",
+            admin: "GET /admin",
+            health: "GET /healthz",
+          },
+        });
       }
       if (path === "/admin" || path === "/admin/" || path.startsWith("/admin/")) {
-        if (path === "/admin" || path === "/admin/") return handleAdmin(req, url);
         if (!authorized(req, url)) return json({ error: "unauthorized" }, 401);
         return handleAdmin(req, url);
       }
@@ -1039,6 +1060,7 @@ export function createApp(cfg, options = {}) {
               object: "model",
               created,
               owned_by: "rudder",
+              description: cfg.modelDescriptions[id] || "",
             })),
           });
         }
