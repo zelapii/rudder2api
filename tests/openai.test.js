@@ -65,6 +65,28 @@ describe("openai mapping", () => {
     expect(() => messagesToPrompt([])).toThrow();
   });
 
+  test("tool calls and tool results are flattened into the transcript", () => {
+    const prompt = messagesToPrompt([
+      { role: "user", content: "What is the weather?" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: { name: "get_weather", arguments: '{"city":"Jakarta"}' },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_1", name: "get_weather", content: "31C, sunny" },
+      { role: "user", content: "Should I bring an umbrella?" },
+    ]);
+    expect(prompt).toContain('Assistant called tools: get_weather({"city":"Jakarta"})');
+    expect(prompt).toContain("Tool result (get_weather): 31C, sunny");
+    expect(prompt.endsWith("Should I bring an umbrella?")).toBe(true);
+  });
+
   test("upstream-style model ids pass through, aliases fall back", () => {
     const cfg = { defaultModel: "th-rudder:free" };
     expect(resolveModel("th-rudder:pro", cfg)).toBe("th-rudder:pro");

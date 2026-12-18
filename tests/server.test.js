@@ -106,6 +106,15 @@ beforeAll(async () => {
               'event: chunk\ndata: {"delta":"Found it"}\n\n',
               'event: done\ndata: {"usage":{"inputTokens":9,"outputTokens":2}}\n\n',
             ]
+          : payload.content.includes("TOOL_TEST")
+          ? [
+              `event: chunk\ndata: ${JSON.stringify({
+                delta: JSON.stringify({
+                  tool_calls: [{ name: "get_weather", arguments: { city: "Jakarta" } }],
+                }),
+              })}\n\n`,
+              'event: done\ndata: {"usage":{"inputTokens":10,"outputTokens":20}}\n\n',
+            ]
           : payload.content.includes("IMAGE_TEST")
           ? [
               'event: image_start\ndata: {"width":1024,"height":1024,"steps":2}\n\n',
@@ -260,6 +269,66 @@ describe("gateway", () => {
       )
     ).text();
     expect(seen.streamBodies.at(-1).webSearch).toBe("auto");
+  });
+
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "get_weather",
+        description: "Get the weather",
+        parameters: { type: "object", properties: { city: { type: "string" } } },
+      },
+    },
+  ];
+
+  test("returns tool calls with finish_reason tool_calls", async () => {
+    const res = await app.fetch(
+      chatRequest({
+        model: "rudder",
+        messages: [{ role: "user", content: "TOOL_TEST" }],
+        tools,
+      }),
+    );
+    const data = await res.json();
+    expect(res.status).toBe(200);
+    expect(data.choices[0].finish_reason).toBe("tool_calls");
+    expect(data.choices[0].message.content).toBeNull();
+    expect(data.choices[0].message.tool_calls[0].function.name).toBe("get_weather");
+    expect(
+      JSON.parse(data.choices[0].message.tool_calls[0].function.arguments),
+    ).toEqual({ city: "Jakarta" });
+    expect(seen.streamBodies.at(-1).content).toContain("get_weather");
+    expect(seen.streamBodies.at(-1).content).toContain("Tool calling protocol");
+  });
+
+  test("streams tool calls", async () => {
+    const res = await app.fetch(
+      chatRequest({
+        model: "rudder",
+        stream: true,
+        messages: [{ role: "user", content: "TOOL_TEST" }],
+        tools,
+      }),
+    );
+    const text = await res.text();
+    expect(text).toContain('"tool_calls"');
+    expect(text).toContain('"name":"get_weather"');
+    expect(text).toContain('"finish_reason":"tool_calls"');
+    expect(text).toContain("data: [DONE]");
+  });
+
+  test("tool_choice none does not inject tool instructions", async () => {
+    await (
+      await app.fetch(
+        chatRequest({
+          messages: [{ role: "user", content: "hi" }],
+          tools,
+          tool_choice: "none",
+        }),
+      )
+    ).text();
+    expect(seen.streamBodies.at(-1).content).not.toContain("get_weather");
   });
 
   test("generates an image and serves it from /v1/media", async () => {

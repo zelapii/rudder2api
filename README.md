@@ -22,6 +22,8 @@ It drives the rudder.chat web API with your own signed-in session (browser cooki
 - Image generation and editing: `POST /v1/images/generations`, `POST /v1/images/edits`,
   plus a public `GET /v1/media/{name}` for generated files
 - Web search with citations returned as `annotations` (`url_citation`)
+- Function calling (emulated): `tools`, `tool_choice`, `tool_calls`, and tool-result
+  messages are translated to/from a strict JSON protocol the model follows
 - Real token usage from the upstream `done` event
 - Automatic `x-th-ca` attestation when rudder.chat enables it
 - Email/password account login from the CLI or the admin panel (the password is
@@ -120,6 +122,7 @@ rudder2api/
 │   ├── cookies.js       # cookie jar parsing/merging/masking
 │   ├── attachments.js   # attachment sources, size limits, SSRF-guarded downloads
 │   ├── openai.js        # message flattening, model mapping, OpenAI chunk helpers
+│   ├── tools.js         # function-calling emulation (prompt, parser, formatter)
 │   └── config.js        # environment configuration
 ├── web/
 │   └── admin.html       # dark admin panel (accounts, login, status)
@@ -132,6 +135,7 @@ rudder2api/
 │   ├── attachments.test.js  # SSRF, data URLs, mime, limits
 │   ├── openai.test.js       # message/model/chunk mapping
 │   ├── cookies.test.js      # cookie jar behavior
+│   ├── tools.test.js        # tool prompt, JSON parsing, OpenAI formatting
 │   └── login.test.js        # login form parsing, multipart, errors
 ├── deploy/
 │   ├── rudder2api.service   # systemd unit
@@ -371,6 +375,63 @@ Search sources are returned as annotations:
 
 When streaming, citations are sent as `delta.annotations` chunks before the text.
 
+### Function calling
+
+rudder.chat has no native structured tool calling, so the gateway emulates it:
+
+1. Tool definitions (`tools` or legacy `functions`) are injected into the prompt.
+2. The model is asked to answer with a JSON envelope such as
+   `{"tool_calls":[{"name":"get_weather","arguments":{"city":"Jakarta"}}]}`.
+3. The gateway parses that envelope and returns standard OpenAI `tool_calls`
+   with `finish_reason: "tool_calls"`.
+
+```bash
+curl http://127.0.0.1:18620/v1/chat/completions \
+  -H "Authorization: Bearer $RUDDER2API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "th-rudder:free",
+    "messages": [{"role": "user", "content": "What is the weather in Jakarta?"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get current weather for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}},
+          "required": ["city"]
+        }
+      }
+    }]
+  }'
+```
+
+Response:
+
+```json
+{
+  "choices": [{
+    "index": 0,
+    "finish_reason": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [{
+        "id": "call_5b4383117d6c4776a9c67198",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": "{\"city\":\"Jakarta\"}"}
+      }]
+    }
+  }]
+}
+```
+
+Send the tool result back as a `{"role": "tool", "tool_call_id": "...", "content": "..."}`
+message, together with the assistant `tool_calls` message, and the gateway
+flattens them into the next upstream prompt. `tool_choice` supports `auto`,
+`none`, `required`, and `{type: "function", function: {name}}`.
+
 ### CLI
 
 ```bash
@@ -513,7 +574,9 @@ proxy and keep the admin key private (see Security).
 
 - Chat, attachments, image generation/editing, and web search are supported.
   Video generation (`/v1/videos`) is not.
-- No tool/function calling (only `web_search` as a search hint).
+- Function calling is emulated through prompting, not native: the model can
+  misformat arguments, and tool-call arguments are not streamed incrementally
+  (they arrive as one delta). `web_search` remains a separate hint, not a tool.
 - One API request = one fresh upstream session; conversation history is flattened into
   the prompt. Very long histories can hit upstream limits.
 - `usage` comes from the upstream `done` event and may be zero if upstream omits it.
@@ -547,7 +610,7 @@ proxy and keep the admin key private (see Security).
 ## Development and testing
 
 ```bash
-bun test                 # 37 tests, no real account needed
+bun test                 # 47 tests, no real account needed
 bun test tests/server.test.js
 ```
 

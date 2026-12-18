@@ -12,6 +12,12 @@ import {
 import { maskJar } from "./cookies.js";
 import { LoginError, loginToRudder } from "./login.js";
 import {
+  buildToolPrompt,
+  normalizeTools,
+  parseToolCalls,
+  toOpenAIToolCalls,
+} from "./tools.js";
+import {
   AuthError,
   RateLimitError,
   RudderUpstream,
@@ -238,7 +244,10 @@ export function createApp(cfg, options = {}) {
    * @param {any} body
    */
   async function handleChat(req, body) {
-    const prompt = messagesToPrompt(body.messages);
+    const basePrompt = messagesToPrompt(body.messages);
+    const tools = normalizeTools(body);
+    const toolPrompt = buildToolPrompt(tools, body.tool_choice ?? body.function_call);
+    const prompt = toolPrompt ? `${toolPrompt}\n\n${basePrompt}` : basePrompt;
     const sources = extractAttachmentSources(body.messages);
     if (sources.length > MAX_ATTACHMENTS) {
       throw new AttachmentError(`at most ${MAX_ATTACHMENTS} attachments per message`);
@@ -249,6 +258,7 @@ export function createApp(cfg, options = {}) {
     const model = resolveModel(body.model, cfg);
     const requestedModel = body.model || cfg.defaultModel;
     const stream = Boolean(body.stream);
+    const includeUsage = Boolean(body.stream_options?.include_usage);
     const id = completionId();
     const created = Math.floor(Date.now() / 1000);
     const webSearch = resolveWebSearch(body);
@@ -261,6 +271,190 @@ export function createApp(cfg, options = {}) {
       attachments,
     });
     store.markOk(handle.account);
+
+    if (tools.length) {
+      const collected = { content: handle.firstText, citations: [], usage: null };
+      try {
+        const collect = (event) => {
+          const err = eventError(event);
+          if (err) throw err;
+          collected.usage = usageFromEvent(event) || collected.usage;
+          const citation = citationFromEvent(event);
+          if (
+            citation &&
+            !collected.citations.some(
+              (c) => c.url_citation.url === citation.url_citation.url,
+            )
+          ) {
+            collected.citations.push(citation);
+          }
+        };
+        for (const event of handle.buffered) collect(event);
+        for (;;) {
+          const { value, done } = await handle.iterator.next();
+          if (done) break;
+          collect(value);
+          collected.content += textOfEvent(value);
+        }
+      } finally {
+        finish(handle);
+      }
+
+      const calls = parseToolCalls(collected.content, tools);
+      const openaiCalls = calls ? toOpenAIToolCalls(calls) : null;
+      const usage = collected.usage || {
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        total_tokens: 0,
+      };
+
+      if (!stream) {
+        const message = openaiCalls
+          ? { role: "assistant", content: null, tool_calls: openaiCalls }
+          : {
+              role: "assistant",
+              content: collected.content,
+              ...(collected.citations.length ? { annotations: collected.citations } : {}),
+            };
+        return json({
+          id,
+          object: "chat.completion",
+          created,
+          model: requestedModel,
+          choices: [
+            {
+              index: 0,
+              message,
+              finish_reason: openaiCalls ? "tool_calls" : "stop",
+            },
+          ],
+          usage,
+        });
+      }
+
+      const encoder = new TextEncoder();
+      const toolStream = new ReadableStream({
+        start(controller) {
+          const push = (payload) => controller.enqueue(encoder.encode(payload));
+          push(
+            sseData(
+              chatChunk({
+                id,
+                created,
+                model: requestedModel,
+                delta: { role: "assistant" },
+              }),
+            ),
+          );
+          for (const citation of collected.citations) {
+            push(
+              sseData(
+                chatChunk({
+                  id,
+                  created,
+                  model: requestedModel,
+                  delta: { annotations: [citation] },
+                }),
+              ),
+            );
+          }
+          if (openaiCalls) {
+            openaiCalls.forEach((call, index) => {
+              push(
+                sseData(
+                  chatChunk({
+                    id,
+                    created,
+                    model: requestedModel,
+                    delta: {
+                      tool_calls: [
+                        {
+                          index,
+                          id: call.id,
+                          type: "function",
+                          function: { name: call.function.name, arguments: "" },
+                        },
+                      ],
+                    },
+                  }),
+                ),
+              );
+              push(
+                sseData(
+                  chatChunk({
+                    id,
+                    created,
+                    model: requestedModel,
+                    delta: {
+                      tool_calls: [
+                        { index, function: { arguments: call.function.arguments } },
+                      ],
+                    },
+                  }),
+                ),
+              );
+            });
+            push(
+              sseData(
+                chatChunk({
+                  id,
+                  created,
+                  model: requestedModel,
+                  delta: {},
+                  finishReason: "tool_calls",
+                }),
+              ),
+            );
+          } else {
+            if (collected.content) {
+              push(
+                sseData(
+                  chatChunk({
+                    id,
+                    created,
+                    model: requestedModel,
+                    delta: { content: collected.content },
+                  }),
+                ),
+              );
+            }
+            push(
+              sseData(
+                chatChunk({
+                  id,
+                  created,
+                  model: requestedModel,
+                  delta: {},
+                  finishReason: "stop",
+                }),
+              ),
+            );
+          }
+          if (includeUsage && collected.usage) {
+            push(
+              sseData({
+                id,
+                object: "chat.completion.chunk",
+                created,
+                model: requestedModel,
+                choices: [],
+                usage,
+              }),
+            );
+          }
+          push(SSE_DONE);
+          controller.close();
+        },
+      });
+      return new Response(toolStream, {
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+        },
+      });
+    }
 
     if (!stream) {
       let content = handle.firstText;
@@ -310,7 +504,6 @@ export function createApp(cfg, options = {}) {
     const buffered = handle.buffered.slice();
     const iterator = handle.iterator;
     let firstText = handle.firstText;
-    const includeUsage = Boolean(body.stream_options?.include_usage);
     const bodyStream = new ReadableStream({
       async start(controller) {
         const push = (payload) => controller.enqueue(encoder.encode(payload));

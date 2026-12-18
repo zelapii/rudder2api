@@ -51,14 +51,36 @@ export function messagesToPrompt(messages) {
   for (const message of messages) {
     const role = String(message?.role || "user");
     const text = contentToText(message?.content).trim();
-    if (!text) continue;
+
     if (role === "system" || role === "developer") {
-      system.push(text);
+      if (text) system.push(text);
       continue;
     }
-    if (role === "assistant") lines.push(`Assistant: ${text}`);
-    else if (role === "tool") lines.push(`Tool result: ${text}`);
-    else lines.push(`User: ${text}`);
+    if (role === "tool") {
+      if (!text) continue;
+      const name = message?.name || message?.tool_call_id || "tool";
+      lines.push(`Tool result (${name}): ${text}`);
+      continue;
+    }
+    if (role === "assistant") {
+      const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+      if (calls.length) {
+        const rendered = calls
+          .map((call) => {
+            const name = call?.function?.name || call?.name || "tool";
+            const args = call?.function?.arguments ?? call?.arguments ?? "";
+            return `${name}(${typeof args === "string" ? args : JSON.stringify(args)})`;
+          })
+          .join(", ");
+        if (text) lines.push(`Assistant: ${text}`);
+        lines.push(`Assistant called tools: ${rendered}`);
+        continue;
+      }
+      if (text) lines.push(`Assistant: ${text}`);
+      continue;
+    }
+    if (!text) continue;
+    lines.push(`User: ${text}`);
   }
 
   const last = lines[lines.length - 1] || "";
