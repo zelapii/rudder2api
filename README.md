@@ -619,6 +619,26 @@ proxy and keep the API key private (see Security).
 
 ---
 
+## Releases
+
+Current version: **0.1.0**
+
+| Version | Highlights |
+| --- | --- |
+| 0.1.0 | OpenAI-compatible chat, attachments, image generation/editing, web search with citations, emulated function calling, round-robin multi-account pool, CLI (`--login`, `--import`, `--test`, `--stats`, `--logs`), Postman documentation |
+
+Published releases: <https://github.com/zelapii/rudder2api/releases>
+
+To publish a new release, bump the version in `package.json`, `src/config.js`
+(`version`), and this README, then:
+
+```bash
+git add -A && git commit -m "chore(release): vX.Y.Z"
+git tag -a vX.Y.Z -m "vX.Y.Z"
+git push origin main vX.Y.Z
+gh release create vX.Y.Z --generate-notes
+```
+
 ## Development and testing
 
 ```bash
